@@ -1,33 +1,72 @@
-name: 24/7 3D Piano Live Stream (YouTube Shorts 9:16)
+name: Endless Piano Live Stream (YouTube Shorts 9:16)
 
 on:
   workflow_dispatch:
+    inputs:
+      quality:
+        description: 'Broadcast profile (smooth recommended for fewer dropped frames)'
+        type: choice
+        required: true
+        default: smooth
+        options:
+          - smooth
+          - fullhd
+      minutes:
+        description: 'Broadcast duration, 5 to 330 minutes'
+        required: true
+        default: '300'
   schedule:
-    # 2 segments × 5 hours = 10 hours/day (IST = UTC+5:30)
-    - cron: '30 6 * * *'   # Segment 1: 12:00 PM IST → 5:00 PM IST
-    - cron: '30 11 * * *'  # Segment 2:  5:00 PM IST → 10:00 PM IST
+    # Preserve existing scheduled sessions (UTC; India is UTC+05:30).
+    - cron: '30 6 * * *'    # 12 PM–5 PM IST
+    - cron: '30 11 * * *'   # 5 PM–10 PM IST
+
+permissions:
+  contents: read
+
+concurrency:
+  group: youtube-endless-piano
+  cancel-in-progress: false
 
 jobs:
   stream:
-    runs-on: ubuntu-latest
-    timeout-minutes: 310   # 5 hrs + 10 min buffer for setup
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      # Retain original repository's legacy secret-name compatibility.
+      YOUTUBE_STREAM_KEY: ${{ secrets.STREAM_KEY || secrets.YOUTUBE_STREAM_KEY || secrets.YOUTUBE_KEY || secrets.LIVE_KEY }}
+      QUALITY: ${{ inputs.quality || 'smooth' }}
+      MINUTES: ${{ inputs.minutes || '300' }}
     steps:
-      - name: Checkout repository files
+      - name: Checkout piano project
         uses: actions/checkout@v4
 
-      # ── Install multimedia & headless browser packages ───────────────
-      - name: Install FFmpeg, Xvfb, PulseAudio, Chromium
+      - name: Install streaming dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg xvfb pulseaudio pulseaudio-utils unclutter
-          if ! which google-chrome &>/dev/null && ! which chromium-browser &>/dev/null && ! which chromium &>/dev/null; then
-            sudo apt-get install -y chromium-browser || sudo apt-get install -y chromium || true
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            ffmpeg xvfb x11-utils pulseaudio pulseaudio-utils
+          command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser
+
+      - name: Validate streaming settings
+        shell: bash
+        run: |
+          if [[ -z "$YOUTUBE_STREAM_KEY" ]]; then
+            echo 'Missing YouTube stream-key secret. Add STREAM_KEY or YOUTUBE_STREAM_KEY.' >&2
+            exit 1
+          fi
+          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || (( MINUTES < 5 || MINUTES > 330 )); then
+            echo 'minutes must be between 5 and 330' >&2
+            exit 1
           fi
 
-      # ── Run 24/7 Python Live Stream Engine (Zero-Lag 6800 Kbps CBR) ──
-      - name: Run 5-Hour Python Live Stream
-        env:
-          STREAM_KEY: ${{ secrets.STREAM_KEY || secrets.YOUTUBE_STREAM_KEY || secrets.YOUTUBE_KEY || secrets.LIVE_KEY }}
+      - name: Stream original piano music and 9:16 video
+        shell: bash
         run: |
-          python3 stream.py
+          chmod +x ./stream.sh
+          if [[ "$QUALITY" == "fullhd" ]]; then
+            WIDTH=1080 HEIGHT=1920 BITRATE=14000k PRESET=ultrafast \
+              RUN_SECONDS="$(( MINUTES * 60 ))" ./stream.sh
+          else
+            WIDTH=720 HEIGHT=1280 BITRATE=5500k PRESET=veryfast \
+              RUN_SECONDS="$(( MINUTES * 60 ))" ./stream.sh
+          fi
