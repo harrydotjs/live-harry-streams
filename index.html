@@ -1,374 +1,432 @@
 <!doctype html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#090e1c">
-  <meta name="description" content="An endless, originally generated piano session with a real-time animated keyboard. No prerecorded music or external audio files.">
+  <meta name="description"
+    content="An endless, originally generated piano session with a real-time animated keyboard. No prerecorded music or external audio files.">
   <title>Nocturne — Endless Generative Piano</title>
   <style>
-    * { box-sizing: border-box; }
-    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #060911; }
-    body { display: grid; place-items: center; color: #e6efff; font-family: system-ui, sans-serif; }
-    #stage { position: relative; width: min(100vw, 56.25vh); height: min(100vh, 177.7778vw); overflow: hidden; }
-    canvas { display: block; width: 100%; height: 100%; }
-    #start { position: absolute; z-index: 2; left: 50%; bottom: 12%; transform: translateX(-50%);
-      border: 1px solid #8ce9df; background: #102431ec; color: #eefffd; padding: 15px 24px;
-      border-radius: 999px; font-weight: 650; font-size: clamp(12px, 2.2vw, 19px); letter-spacing: .02em;
-      white-space: nowrap; cursor: pointer; box-shadow: 0 8px 38px #0009; }
-    #start:hover { background: #1b4651; }
-    #start[hidden] { display: none; }
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #060911;
+    }
+
+    body {
+      display: grid;
+      place-items: center;
+      color: #e6efff;
+      font-family: system-ui, sans-serif;
+    }
+
+    #stage {
+      position: relative;
+      width: min(100vw, 56.25vh);
+      height: min(100vh, 177.7778vw);
+      overflow: hidden;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
   </style>
 </head>
+
 <body>
-<div id="stage">
-  <canvas id="piano" role="img" aria-label="Animated piano playing continuously generated original melodies"></canvas>
-  <button id="start" type="button">▶ Start the piano</button>
-</div>
-<script>
-(() => {
-  'use strict';
-  // This is an entirely self-contained procedural instrument. No samples, APIs,
-  // recordings, third-party music or external dependencies are used.
-  const STREAM = new URLSearchParams(location.search).has('stream');
-  const W = 720, H = 1280;
-  const canvas = document.getElementById('piano');
-  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-  const startBtn = document.getElementById('start');
-  const bg = document.createElement('canvas');
-  bg.width = W; bg.height = H;
-  const bgc = bg.getContext('2d');
-  const BPM = 88;
-  const STEP = 60 / BPM / 2; // eighth notes
-  const NOTE_TRAVEL = 3.25; // seconds of falling notes visible before sounding
-  const NOTE_Y = 986;
-  const KB_LEFT = 40, KB_WIDTH = 640, WHITE_COUNT = 21, KEY_W = KB_WIDTH / WHITE_COUNT;
-  const WHITE_SET = new Set([0, 2, 4, 5, 7, 9, 11]);
-  const WHITE_NOTES = [], BLACK_NOTES = [], KEY_POS = new Map();
-  let whiteIndex = 0;
-  for (let midi = 48; midi <= 83; midi++) {
-    const white = WHITE_SET.has(midi % 12);
-    const x = KB_LEFT + (white ? whiteIndex * KEY_W : whiteIndex * KEY_W - KEY_W * .29);
-    KEY_POS.set(midi, { x: x + (white ? KEY_W / 2 : KEY_W * .29), white });
-    (white ? WHITE_NOTES : BLACK_NOTES).push(midi);
-    if (white) whiteIndex++;
-  }
-  const CHORDS = {
-    C:  { root:48, tones:[60,64,67,72], name:'C MAJOR' },
-    Am: { root:57, tones:[60,64,69,72], name:'A MINOR' },
-    F:  { root:53, tones:[60,65,69,72], name:'F MAJOR' },
-    G:  { root:55, tones:[62,67,71,74], name:'G MAJOR' },
-    Dm: { root:50, tones:[62,65,69,74], name:'D MINOR' },
-    Em: { root:52, tones:[64,67,71,76], name:'E MINOR' }
-  };
-  const PROGRESSIONS = [
-    ['Am','F','C','G'], ['C','G','Am','F'],
-    ['F','C','G','Am'], ['C','Am','Dm','G'], ['Am','Dm','G','C']
-  ];
-  const SCALE = [60,62,64,65,67,69,71,72,74,76,77,79,81];
-  const palette = { melody:'#7af4de', chord:'#b1a0ff', bass:'#ffcc91' };
-  let audio = null, master = null, echoSend = null, echo = null;
-  let timer = null, running = false, planningAt = 0, nextStep = 0;
-  let stepIndex = 0, barIndex = 0, progression = 0, previousMelody = 72;
-  let notes = [], chordChanges = [], currentChord = 'A MINOR', activeBuffers = new Map();
-  let lastFrame = 0;
-  const rand = (a,b) => a + Math.random() * (b-a);
-  const choose = arr => arr[Math.floor(Math.random() * arr.length)];
-
-  function makeBackground() {
-    const g = bgc.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, '#0b1529'); g.addColorStop(.43, '#101c31');
-    g.addColorStop(.79, '#102438'); g.addColorStop(1, '#080e1b');
-    bgc.fillStyle = g; bgc.fillRect(0, 0, W, H);
-    const glows = [
-      [135,190,410,'rgba(68,89,151,.24)'],
-      [615,390,400,'rgba(28,160,154,.13)'],
-      [300,880,390,'rgba(79,67,159,.19)']
-    ];
-    for (const [x,y,r,col] of glows) {
-      const a = bgc.createRadialGradient(x,y,1,x,y,r);
-      a.addColorStop(0,col); a.addColorStop(1,'rgba(0,0,0,0)');
-      bgc.fillStyle=a; bgc.fillRect(x-r,y-r,r*2,r*2);
-    }
-    bgc.strokeStyle = 'rgba(163,204,229,.045)'; bgc.lineWidth = 1;
-    for (let x=26; x<W; x+=38) { bgc.beginPath();bgc.moveTo(x,515);bgc.lineTo(x,985);bgc.stroke(); }
-    for (let y=530; y<980; y+=42) { bgc.beginPath();bgc.moveTo(22,y);bgc.lineTo(W-22,y);bgc.stroke(); }
-    // Deterministic faint stars: no full-screen heavy particles or video assets.
-    let seed = 741;
-    const seeded=()=>((seed = (1664525*seed + 1013904223) >>> 0) / 4294967296);
-    for (let i=0;i<125;i++) {
-      bgc.fillStyle = `rgba(204,235,255,${.06+seeded()*.14})`;
-      bgc.beginPath(); bgc.arc(seeded()*W, seeded()*980, .35+seeded()*1.1, 0, Math.PI*2); bgc.fill();
-    }
-    const bottom = bgc.createLinearGradient(0,1120,0,1280);
-    bottom.addColorStop(0,'rgba(2,6,13,0)'); bottom.addColorStop(1,'rgba(2,6,13,.72)');
-    bgc.fillStyle=bottom;bgc.fillRect(0,1120,W,160);
-  }
-  function setSize() {
-    const r = canvas.getBoundingClientRect();
-    // Retain native display resolution for crisp 1080p; draw coordinates are 720x1280.
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.max(360, Math.round(r.width*pixelRatio));
-    canvas.height = Math.max(640, Math.round(r.height*pixelRatio));
-    ctx.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);
-  }
-  makeBackground(); setSize();
-  window.addEventListener('resize', setSize, {passive:true});
-
-  function text(t,x,y,font,color,align='center') {
-    ctx.font=font;ctx.fillStyle=color;ctx.textAlign=align;ctx.fillText(t,x,y);
-  }
-  function roundedRect(x,y,w,h,r) {
-    const rr=Math.min(r,w/2,h/2);
-    ctx.beginPath();ctx.moveTo(x+rr,y);ctx.arcTo(x+w,y,x+w,y+h,rr);
-    ctx.arcTo(x+w,y+h,x,y+h,rr);ctx.arcTo(x,y+h,x,y,rr);
-    ctx.arcTo(x,y,x+w,y,rr);ctx.closePath();
-  }
-  function drawPill(x,y,w,h,label,fill,stroke,color) {
-    ctx.fillStyle=fill;roundedRect(x,y,w,h,h/2);ctx.fill();
-    ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();
-    text(label,x+w/2,y+h/2+5,'600 15px system-ui',color);
-  }
-  function activeLevel(midi, now) {
-    let power=0;
-    for (const n of notes) {
-      if (n.midi!==midi || now<n.when || now>n.when+n.dur+.3) continue;
-      power=Math.max(power, Math.max(0,1-(now-n.when)/(n.dur+.3)));
-    }
-    return power;
-  }
-  function drawKeyboard(now) {
-    ctx.save();
-    ctx.shadowColor='rgba(1,5,13,.75)';ctx.shadowBlur=30;ctx.shadowOffsetY=19;
-    ctx.fillStyle='#09101c'; roundedRect(27,965,666,242,13);ctx.fill();
-    ctx.restore();
-    ctx.fillStyle='#182638';roundedRect(33,969,654,217,8);ctx.fill();
-    // White and black keys are drawn in separate passes for accurate overlap.
-    for (let i=0;i<WHITE_NOTES.length;i++) {
-      const midi=WHITE_NOTES[i], x=KB_LEFT+i*KEY_W, activity=activeLevel(midi,now);
-      const g=ctx.createLinearGradient(0,NOTE_Y,0,1177);
-      g.addColorStop(0,activity? '#bffaf3':'#d5e5ed');
-      g.addColorStop(.66,activity?'#9ce4db':'#f0f3f1');
-      g.addColorStop(1,activity?'#6ec6c1':'#c1d1db');
-      ctx.fillStyle=g; roundedRect(x+1,NOTE_Y,KEY_W-2,192,4);ctx.fill();
-      if(activity>.02){ctx.fillStyle=`rgba(100,241,220,${activity*.42})`;roundedRect(x+1,NOTE_Y,KEY_W-2,192,4);ctx.fill();}
-      ctx.strokeStyle='rgba(5,15,27,.52)';ctx.lineWidth=.8;ctx.stroke();
-    }
-    for (const midi of BLACK_NOTES) {
-      const p=KEY_POS.get(midi), activity=activeLevel(midi,now);
-      const x=p.x-KEY_W*.31, width=KEY_W*.62;
-      ctx.shadowColor='rgba(0,0,0,.6)';ctx.shadowBlur=7;ctx.shadowOffsetY=6;
-      const k=ctx.createLinearGradient(0,NOTE_Y,0,1108);
-      k.addColorStop(0,activity?'#2e9e9f':'#1b293c');
-      k.addColorStop(.83,activity?'#2bcbbd':'#0a1425');
-      k.addColorStop(1,activity?'#88f7de':'#27344b');
-      ctx.fillStyle=k;roundedRect(x,NOTE_Y,width,120,4);ctx.fill();
-      ctx.shadowBlur=0;ctx.shadowOffsetY=0;
-      ctx.fillStyle='rgba(196,223,240,.1)';ctx.fillRect(x+3,NOTE_Y+7,2,82);
-    }
-    const edge=ctx.createLinearGradient(0,1179,0,1196);
-    edge.addColorStop(0,'#24384a');edge.addColorStop(1,'#08121f');
-    ctx.fillStyle=edge;roundedRect(32,1177,656,17,4);ctx.fill();
-    for (let i=0;i<WHITE_NOTES.length;i+=7) {
-      text(['C3','C4','C5'][i/7],KB_LEFT+(i+.5)*KEY_W,1154,'600 11px system-ui','rgba(24,43,65,.55)');
-    }
-  }
-  function drawNotes(now) {
-    ctx.save();
-    ctx.beginPath();ctx.rect(25,510,670,NOTE_Y-510);ctx.clip();
-    const falling=notes.filter(n => n.when>now-.06 && n.when<now+NOTE_TRAVEL && KEY_POS.has(n.midi));
-    falling.sort((a,b)=>a.when-b.when);
-    for(const n of falling){
-      const p=KEY_POS.get(n.midi);
-      const h=Math.max(19, Math.min(112,n.dur*94));
-      const bottom=NOTE_Y-(n.when-now)*(NOTE_Y-520)/NOTE_TRAVEL;
-      const top=bottom-h;
-      const w=p.white?KEY_W*.71:KEY_W*.46;
-      const x=p.x-w/2;
-      const color=palette[n.voice];
-      ctx.globalAlpha=.16;
-      ctx.fillStyle=color;roundedRect(x-3,top-4,w+6,h+8,7);ctx.fill();
-      ctx.globalAlpha=.9;
-      const grad=ctx.createLinearGradient(x,top,x,bottom);
-      grad.addColorStop(0,color);grad.addColorStop(1,n.voice==='melody'?'#40a7b9':color);
-      ctx.fillStyle=grad;roundedRect(x,top,w,h,5);ctx.fill();
-      ctx.globalAlpha=.32;ctx.fillStyle='white';roundedRect(x+2,top+2,w-4,Math.min(7,h-4),3);ctx.fill();
-    }
-    ctx.globalAlpha=1;
-    const vanishing=ctx.createLinearGradient(0,495,0,620);
-    vanishing.addColorStop(0,'#101c31');vanishing.addColorStop(1,'rgba(16,28,49,0)');
-    ctx.fillStyle=vanishing;ctx.fillRect(25,490,670,130);
-    ctx.restore();
-    const light=ctx.createLinearGradient(0,973,0,993);
-    light.addColorStop(0,'rgba(106,246,229,0)');light.addColorStop(.7,'rgba(134,240,223,.6)');light.addColorStop(1,'rgba(106,246,229,.04)');
-    ctx.fillStyle=light;ctx.fillRect(35,968,650,25);
-  }
-  function frame(t) {
-    requestAnimationFrame(frame);
-    if(t-lastFrame < 1000/30) return;
-    lastFrame=t;
-    const now=audio?audio.currentTime:0;
-    ctx.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);
-    ctx.drawImage(bg,0,0);
-    // Header
-    ctx.fillStyle='rgba(142,243,228,.85)';ctx.beginPath();ctx.arc(51,55,5,0,2*Math.PI);ctx.fill();
-    text('NOCTURNE',73,62,'600 18px system-ui','#cdeeea','left');
-    drawPill(554,34,120,38,STREAM?'● LIVE':'● MUSIC','rgba(24,69,75,.54)','rgba(90,202,187,.45)','#a5eee1');
-    text('ENDLESS',360,174,'500 68px Georgia, serif','#f6f5f0');
-    text('PIANO',360,248,'italic 68px Georgia, serif','#b7e7e1');
-    text('ORIGINAL GENERATIVE MELODIES',360,295,'500 16px system-ui','#9db8c6');
-    // Animated circular tempo visualization: inexpensive paths, no WebGL.
-    const beat=audio?(now*BPM/60)%1:(t/1800)%1;
-    const scale=1+.035*Math.exp(-beat*7);
-    ctx.strokeStyle='rgba(127,225,217,.19)';ctx.lineWidth=1.5;
-    for(let k=0;k<3;k++){
-      ctx.beginPath();ctx.arc(360,402,(60+k*22)*scale,0,Math.PI*2);ctx.stroke();
-    }
-    ctx.fillStyle='rgba(96,222,209,.09)';ctx.beginPath();ctx.arc(360,402,65*scale,0,2*Math.PI);ctx.fill();
-    text('NOW PLAYING',360,391,'600 13px system-ui','#8babae');
-    text(running?currentChord:'READY TO PLAY',360,420,'600 25px system-ui','#e8fff8');
-    text('Every note made in real time',360,477,'400 16px system-ui','#a7b9c8');
-    // Fine divider + music score markers
-    drawNotes(now);
-    ctx.strokeStyle='rgba(134,203,212,.24)';ctx.beginPath();ctx.moveTo(38,515);ctx.lineTo(682,515);ctx.stroke();
-    text('MELODY',42,548,'600 12px system-ui','#8ccbbf','left');
-    text(`${BPM} BPM  ·  4/4`,676,548,'500 12px system-ui','#91aebe','right');
-    drawKeyboard(now);
-    ctx.strokeStyle='rgba(180,231,229,.13)';ctx.beginPath();ctx.moveTo(40,1222);ctx.lineTo(680,1222);ctx.stroke();
-    text('♫  NO SAMPLES  •  ALWAYS EVOLVING',360,1253,'500 13px system-ui','#a0b5bd');
-  }
-  requestAnimationFrame(frame);
-
-  // Each note is synthesized mathematically into a short piano-like waveform.
-  // This caches only the pitches actually used, and requires NO audio downloads.
-  function pianoBuffer(midi) {
-    if(activeBuffers.has(midi)) return activeBuffers.get(midi);
-    const sr=audio.sampleRate, seconds=2.45, len=Math.ceil(seconds*sr);
-    const buf=audio.createBuffer(1,len,sr), data=buf.getChannelData(0);
-    const f=440*Math.pow(2,(midi-69)/12), tau=2*Math.PI*f;
-    let seed=(midi*99173+11) >>> 0;
-    for(let i=0;i<len;i++){
-      const t=i/sr;
-      const a=Math.min(1,t/.004);
-      const fundamental=.68*Math.exp(-1.48*t)*Math.sin(tau*t);
-      const partial2=.19*Math.exp(-3.0*t)*Math.sin(tau*2.004*t+.15);
-      const partial3=.11*Math.exp(-4.5*t)*Math.sin(tau*3.013*t+.4);
-      const partial4=.055*Math.exp(-6.8*t)*Math.sin(tau*4.04*t);
-      const partial5=.025*Math.exp(-8.5*t)*Math.sin(tau*5.08*t);
-      seed=(1664525*seed+1013904223)>>>0;
-      const hammer=((seed/4294967296)-.5)*.065*Math.exp(-45*t);
-      data[i]=a*(fundamental+partial2+partial3+partial4+partial5+hammer)*.90;
-    }
-    activeBuffers.set(midi,buf);
-    return buf;
-  }
-  function sound(n) {
-    if(!audio || audio.state!=='running') return;
-    const when=Math.max(n.when,audio.currentTime+.005);
-    const src=audio.createBufferSource();src.buffer=pianoBuffer(n.midi);
-    const vol={melody:.30,chord:.12,bass:.19}[n.voice]*n.strength;
-    const g=audio.createGain();
-    g.gain.setValueAtTime(.0001,when);
-    g.gain.exponentialRampToValueAtTime(Math.max(.0002,vol),when+.008);
-    g.gain.exponentialRampToValueAtTime(Math.max(.00015,vol*.40),when+.17);
-    const release=Math.min(2.42,Math.max(.7,n.dur+1.0));
-    g.gain.exponentialRampToValueAtTime(.0001,when+release);
-    src.connect(g);g.connect(master);g.connect(echoSend);
-    src.start(when);src.stop(when+Math.min(2.44,release+.02));
-    src.onended=()=>{try{src.disconnect();g.disconnect();}catch(_){}};
-  }
-  function addNote(midi,when,dur,voice,strength=1) {
-    if(!KEY_POS.has(midi)) return;
-    notes.push({midi,when,dur,voice,strength,scheduled:false});
-  }
-  function melodyPitch(chord) {
-    const chordTones=chord.tones.flatMap(v=>[v,v+12]).filter(v=>v>=64&&v<=81);
-    const options=(Math.random()<.76 ? chordTones : SCALE.filter(v=>v>=64&&v<=81));
-    const nearby=options.filter(v=>Math.abs(v-previousMelody)<=5);
-    let result=choose(nearby.length?nearby:options);
-    if(Math.random()<.12) result=previousMelody;
-    previousMelody=result;
-    return result;
-  }
-  function planStep() {
-    const sub=stepIndex%8;
-    if(sub===0){
-      if(barIndex%4===0){
-        // A different chord sequence every four bars; never a prerecorded track.
-        let next=Math.floor(Math.random()*PROGRESSIONS.length);
-        if(next===progression) next=(next+1)%PROGRESSIONS.length;
-        progression=next;
+  <div id="stage">
+    <canvas id="piano" role="img" aria-label="Animated piano playing continuously generated original melodies"></canvas>
+  </div>
+  <script>
+    (() => {
+      'use strict';
+      // This is an entirely self-contained procedural instrument. No samples, APIs,
+      // recordings, third-party music or external dependencies are used.
+      const STREAM = new URLSearchParams(location.search).has('stream');
+      const W = 720, H = 1280;
+      const canvas = document.getElementById('piano');
+      const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+      const bg = document.createElement('canvas');
+      bg.width = W; bg.height = H;
+      const bgc = bg.getContext('2d');
+      const BPM = 88;
+      const STEP = 60 / BPM / 2; // eighth notes
+      const NOTE_TRAVEL = 3.25; // seconds of falling notes visible before sounding
+      const NOTE_TOP_Y = 160; // where falling notes begin
+      // Piano keyboard strike line (elevated upper position)
+      const NOTE_Y = 500;
+      const KB_LEFT = 40, KB_WIDTH = 640, WHITE_COUNT = 21, KEY_W = KB_WIDTH / WHITE_COUNT;
+      const WHITE_SET = new Set([0, 2, 4, 5, 7, 9, 11]);
+      const WHITE_NOTES = [], BLACK_NOTES = [], KEY_POS = new Map();
+      let whiteIndex = 0;
+      for (let midi = 48; midi <= 83; midi++) {
+        const white = WHITE_SET.has(midi % 12);
+        const x = KB_LEFT + (white ? whiteIndex * KEY_W : whiteIndex * KEY_W - KEY_W * .29);
+        KEY_POS.set(midi, { x: x + (white ? KEY_W / 2 : KEY_W * .29), white });
+        (white ? WHITE_NOTES : BLACK_NOTES).push(midi);
+        if (white) whiteIndex++;
       }
-      const chord=CHORDS[PROGRESSIONS[progression][barIndex%4]];
-      chordChanges.push({when:planningAt,name:chord.name});
-      addNote(chord.root,planningAt,1.12,'bass',.95);
-      // Airy chord spread, quieter than the melody.
-      for(let i=0;i<3;i++) addNote(chord.tones[i],planningAt+i*.045,1.45,'chord',rand(.76,.94));
-    }
-    const chord=CHORDS[PROGRESSIONS[progression][barIndex%4]];
-    if(sub===4) addNote(chord.root+7 <= 83 ? chord.root+7 : chord.root,planningAt,.74,'bass',.62);
-    if(sub===2||sub===6) addNote(choose(chord.tones),planningAt,.55,'chord',.64);
-    if(sub===0||Math.random()<.78) {
-      const midi=melodyPitch(chord);
-      const dur=choose([STEP*.78, STEP*1.36, STEP*1.85]);
-      addNote(midi,planningAt+rand(0,.012),dur,'melody',rand(.82,1.08));
-    }
-    planningAt+=STEP;
-    stepIndex++;
-    if(stepIndex%8===0) barIndex++;
-  }
-  function scheduler() {
-    if(!running||!audio) return;
-    const now=audio.currentTime;
-    while(planningAt<now+NOTE_TRAVEL+.2) planStep();
-    for(const n of notes){
-      if(!n.scheduled && n.when < now+.19){sound(n);n.scheduled=true;}
-    }
-    while(chordChanges.length && chordChanges[0].when<=now){
-      currentChord=chordChanges.shift().name;
-    }
-    // Bounded arrays: essential for hour-long streaming without memory growth.
-    notes=notes.filter(n=>n.when+n.dur>now-.45);
-  }
-  async function startMusic() {
-    if(running) return;
-    try {
-      const AudioCtor=window.AudioContext||window.webkitAudioContext;
-      if(!AudioCtor) throw new Error('Web Audio not supported');
-      audio=new AudioCtor({latencyHint:'playback'});
-      master=audio.createGain();master.gain.value=.86;
-      const limiter=audio.createDynamicsCompressor();
-      limiter.threshold.value=-9;limiter.knee.value=12;limiter.ratio.value=3;
-      limiter.attack.value=.008;limiter.release.value=.2;
-      master.connect(limiter);limiter.connect(audio.destination);
-      echoSend=audio.createGain();echoSend.gain.value=.11;
-      echo=audio.createDelay(.8);echo.delayTime.value=.29;
-      const feedback=audio.createGain();feedback.gain.value=.18;
-      const echoFilter=audio.createBiquadFilter();echoFilter.type='lowpass';echoFilter.frequency.value=2600;
-      echoSend.connect(echo);echo.connect(echoFilter);echoFilter.connect(feedback);
-      feedback.connect(echo);echoFilter.connect(limiter);
-      await audio.resume();
-      if(audio.state!=='running') throw new Error('Audio cannot start automatically');
-      running=true; planningAt=audio.currentTime+.38;
-      nextStep=planningAt;
-      startBtn.hidden=true;
-      scheduler();
-      timer=setInterval(scheduler,40);
-      window.addEventListener('pagehide',()=>{clearInterval(timer);audio?.close();},{once:true});
-    } catch(err) {
-      console.error('Piano startup problem:',err);
-      startBtn.hidden=false;
-      startBtn.textContent='▶ Tap to enable audio';
-      running=false;
-    }
-  }
-  startBtn.addEventListener('click',startMusic);
-  // The GitHub streamer starts Chrome with --autoplay-policy=no-user-gesture-required.
-  // Regular web visitors may have to click once due to browser audio policies.
-  if(STREAM){startBtn.hidden=true;setTimeout(startMusic,650);}
-  window.addEventListener('keydown',(e)=>{if((e.key===' '||e.key==='Enter')&&!running)startMusic();});
-  window.PIANO_STATUS=()=>({running,audioState:audio?.state||'not-started',notesPending:notes.length,currentChord});
-})();
-</script>
+      const CHORDS = {
+        C: { root: 48, tones: [60, 64, 67, 72], name: 'C MAJOR' },
+        Am: { root: 57, tones: [60, 64, 69, 72], name: 'A MINOR' },
+        F: { root: 53, tones: [60, 65, 69, 72], name: 'F MAJOR' },
+        G: { root: 55, tones: [62, 67, 71, 74], name: 'G MAJOR' },
+        Dm: { root: 50, tones: [62, 65, 69, 74], name: 'D MINOR' },
+        Em: { root: 52, tones: [64, 67, 71, 76], name: 'E MINOR' }
+      };
+      const PROGRESSIONS = [
+        ['Am', 'F', 'C', 'G'], ['C', 'G', 'Am', 'F'],
+        ['F', 'C', 'G', 'Am'], ['C', 'Am', 'Dm', 'G'], ['Am', 'Dm', 'G', 'C']
+      ];
+      const SCALE = [60, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81];
+      const palette = { melody: '#7af4de', chord: '#b1a0ff', bass: '#ffcc91' };
+      let audio = null, master = null, echoSend = null, echo = null;
+      let timer = null, running = false, planningAt = 0, nextStep = 0;
+      let stepIndex = 0, barIndex = 0, progression = 0, previousMelody = 72;
+      let notes = [], chordChanges = [], currentChord = 'A MINOR', activeBuffers = new Map();
+      let lastFrame = 0;
+      const rand = (a, b) => a + Math.random() * (b - a);
+      const choose = arr => arr[Math.floor(Math.random() * arr.length)];
+
+      function makeBackground() {
+        const g = bgc.createLinearGradient(0, 0, 0, H);
+        g.addColorStop(0, '#0b1529'); g.addColorStop(.43, '#101c31');
+        g.addColorStop(.79, '#102438'); g.addColorStop(1, '#080e1b');
+        bgc.fillStyle = g; bgc.fillRect(0, 0, W, H);
+        const glows = [
+          [135, 190, 410, 'rgba(68,89,151,.24)'],
+          [615, 390, 400, 'rgba(28,160,154,.13)'],
+          [300, 880, 390, 'rgba(79,67,159,.19)']
+        ];
+        for (const [x, y, r, col] of glows) {
+          const a = bgc.createRadialGradient(x, y, 1, x, y, r);
+          a.addColorStop(0, col); a.addColorStop(1, 'rgba(0,0,0,0)');
+          bgc.fillStyle = a; bgc.fillRect(x - r, y - r, r * 2, r * 2);
+        }
+        bgc.strokeStyle = 'rgba(163,204,229,.045)'; bgc.lineWidth = 1;
+        for (let x = 26; x < W; x += 38) { bgc.beginPath(); bgc.moveTo(x, NOTE_TOP_Y); bgc.lineTo(x, NOTE_Y - 1); bgc.stroke(); }
+        for (let y = NOTE_TOP_Y + 15; y < NOTE_Y - 6; y += 42) { bgc.beginPath(); bgc.moveTo(22, y); bgc.lineTo(W - 22, y); bgc.stroke(); }
+        // Deterministic faint stars: no full-screen heavy particles or video assets.
+        let seed = 741;
+        const seeded = () => ((seed = (1664525 * seed + 1013904223) >>> 0) / 4294967296);
+        for (let i = 0; i < 125; i++) {
+          bgc.fillStyle = `rgba(204,235,255,${.06 + seeded() * .14})`;
+          bgc.beginPath(); bgc.arc(seeded() * W, seeded() * H, .35 + seeded() * 1.1, 0, Math.PI * 2); bgc.fill();
+        }
+        const bottom = bgc.createLinearGradient(0, 1120, 0, 1280);
+        bottom.addColorStop(0, 'rgba(2,6,13,0)'); bottom.addColorStop(1, 'rgba(2,6,13,.72)');
+        bgc.fillStyle = bottom; bgc.fillRect(0, 1120, W, 160);
+      }
+      function setSize() {
+        const r = canvas.getBoundingClientRect();
+        // Retain native display resolution for crisp 1080p; draw coordinates are 720x1280.
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.max(360, Math.round(r.width * pixelRatio));
+        canvas.height = Math.max(640, Math.round(r.height * pixelRatio));
+        ctx.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
+      }
+      makeBackground(); setSize();
+      window.addEventListener('resize', setSize, { passive: true });
+
+      function text(t, x, y, font, color, align = 'center') {
+        ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align; ctx.fillText(t, x, y);
+      }
+      function roundedRect(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath(); ctx.moveTo(x + rr, y); ctx.arcTo(x + w, y, x + w, y + h, rr);
+        ctx.arcTo(x + w, y + h, x, y + h, rr); ctx.arcTo(x, y + h, x, y, rr);
+        ctx.arcTo(x, y, x + w, y, rr); ctx.closePath();
+      }
+      function drawPill(x, y, w, h, label, fill, stroke, color) {
+        ctx.fillStyle = fill; roundedRect(x, y, w, h, h / 2); ctx.fill();
+        ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke();
+        text(label, x + w / 2, y + h / 2 + 5, '600 15px system-ui', color);
+      }
+      function activeLevel(midi, now) {
+        let power = 0;
+        for (const n of notes) {
+          if (n.midi !== midi || now < n.when || now > n.when + n.dur + .3) continue;
+          power = Math.max(power, Math.max(0, 1 - (now - n.when) / (n.dur + .3)));
+        }
+        return power;
+      }
+      function drawKeyboard(now) {
+        ctx.save();
+        ctx.shadowColor = 'rgba(1,5,13,.75)'; ctx.shadowBlur = 30; ctx.shadowOffsetY = 19;
+        ctx.fillStyle = '#09101c'; roundedRect(27, NOTE_Y - 21, 666, 242, 13); ctx.fill();
+        ctx.restore();
+        ctx.fillStyle = '#182638'; roundedRect(33, NOTE_Y - 17, 654, 217, 8); ctx.fill();
+        // White and black keys are drawn in separate passes for accurate overlap.
+        for (let i = 0; i < WHITE_NOTES.length; i++) {
+          const midi = WHITE_NOTES[i], x = KB_LEFT + i * KEY_W, activity = activeLevel(midi, now);
+          const g = ctx.createLinearGradient(0, NOTE_Y, 0, NOTE_Y + 191);
+          g.addColorStop(0, activity ? '#bffaf3' : '#d5e5ed');
+          g.addColorStop(.66, activity ? '#9ce4db' : '#f0f3f1');
+          g.addColorStop(1, activity ? '#6ec6c1' : '#c1d1db');
+          ctx.fillStyle = g; roundedRect(x + 1, NOTE_Y, KEY_W - 2, 192, 4); ctx.fill();
+          if (activity > .02) { ctx.fillStyle = `rgba(100,241,220,${activity * .42})`; roundedRect(x + 1, NOTE_Y, KEY_W - 2, 192, 4); ctx.fill(); }
+          ctx.strokeStyle = 'rgba(5,15,27,.52)'; ctx.lineWidth = .8; ctx.stroke();
+        }
+        for (const midi of BLACK_NOTES) {
+          const p = KEY_POS.get(midi), activity = activeLevel(midi, now);
+          const x = p.x - KEY_W * .31, width = KEY_W * .62;
+          ctx.shadowColor = 'rgba(0,0,0,.6)'; ctx.shadowBlur = 7; ctx.shadowOffsetY = 6;
+          const k = ctx.createLinearGradient(0, NOTE_Y, 0, NOTE_Y + 122);
+          k.addColorStop(0, activity ? '#2e9e9f' : '#1b293c');
+          k.addColorStop(.83, activity ? '#2bcbbd' : '#0a1425');
+          k.addColorStop(1, activity ? '#88f7de' : '#27344b');
+          ctx.fillStyle = k; roundedRect(x, NOTE_Y, width, 120, 4); ctx.fill();
+          ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+          ctx.fillStyle = 'rgba(196,223,240,.1)'; ctx.fillRect(x + 3, NOTE_Y + 7, 2, 82);
+        }
+        const edge = ctx.createLinearGradient(0, NOTE_Y + 193, 0, NOTE_Y + 210);
+        edge.addColorStop(0, '#24384a'); edge.addColorStop(1, '#08121f');
+        ctx.fillStyle = edge; roundedRect(32, NOTE_Y + 191, 656, 17, 4); ctx.fill();
+        for (let i = 0; i < WHITE_NOTES.length; i += 7) {
+          text(['C3', 'C4', 'C5'][i / 7], KB_LEFT + (i + .5) * KEY_W, NOTE_Y + 168, '600 11px system-ui', 'rgba(24,43,65,.55)');
+        }
+      }
+      function drawNotes(now) {
+        ctx.save();
+        ctx.beginPath(); ctx.rect(25, NOTE_TOP_Y - 5, 670, NOTE_Y - (NOTE_TOP_Y - 5)); ctx.clip();
+        const falling = notes.filter(n => n.when > now - .06 && n.when < now + NOTE_TRAVEL && KEY_POS.has(n.midi));
+        falling.sort((a, b) => a.when - b.when);
+        for (const n of falling) {
+          const p = KEY_POS.get(n.midi);
+          const h = Math.max(19, Math.min(112, n.dur * 94));
+          const bottom = NOTE_Y - (n.when - now) * (NOTE_Y - NOTE_TOP_Y) / NOTE_TRAVEL;
+          const top = bottom - h;
+          const w = p.white ? KEY_W * .71 : KEY_W * .46;
+          const x = p.x - w / 2;
+          const color = palette[n.voice];
+          ctx.globalAlpha = .16;
+          ctx.fillStyle = color; roundedRect(x - 3, top - 4, w + 6, h + 8, 7); ctx.fill();
+          ctx.globalAlpha = .9;
+          const grad = ctx.createLinearGradient(x, top, x, bottom);
+          grad.addColorStop(0, color); grad.addColorStop(1, n.voice === 'melody' ? '#40a7b9' : color);
+          ctx.fillStyle = grad; roundedRect(x, top, w, h, 5); ctx.fill();
+          ctx.globalAlpha = .32; ctx.fillStyle = 'white'; roundedRect(x + 2, top + 2, w - 4, Math.min(7, h - 4), 3); ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+        const vanishing = ctx.createLinearGradient(0, NOTE_TOP_Y - 10, 0, NOTE_TOP_Y + 70);
+        vanishing.addColorStop(0, '#101c31'); vanishing.addColorStop(1, 'rgba(16,28,49,0)');
+        ctx.fillStyle = vanishing; ctx.fillRect(25, NOTE_TOP_Y - 15, 670, 85);
+        ctx.restore();
+        const light = ctx.createLinearGradient(0, NOTE_Y - 13, 0, NOTE_Y + 7);
+        light.addColorStop(0, 'rgba(106,246,229,0)'); light.addColorStop(.7, 'rgba(134,240,223,.6)'); light.addColorStop(1, 'rgba(106,246,229,.04)');
+        ctx.fillStyle = light; ctx.fillRect(35, NOTE_Y - 18, 650, 25);
+      }
+      function frame(t) {
+        requestAnimationFrame(frame);
+        if (t - lastFrame < 1000 / 30) return;
+        lastFrame = t;
+        const now = audio ? audio.currentTime : 0;
+        ctx.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
+        ctx.drawImage(bg, 0, 0);
+        // Compact Top Header
+        ctx.fillStyle = 'rgba(142,243,228,.85)'; ctx.beginPath(); ctx.arc(51, 46, 5, 0, 2 * Math.PI); ctx.fill();
+        text('NOCTURNE', 73, 52, '600 17px system-ui', '#cdeeea', 'left');
+        drawPill(554, 28, 120, 36, STREAM ? '● LIVE' : '● MUSIC', 'rgba(24,69,75,.54)', 'rgba(90,202,187,.45)', '#a5eee1');
+        text('ENDLESS PIANO', 360, 102, '500 42px Georgia, serif', '#f6f5f0');
+        text('ORIGINAL GENERATIVE MELODIES', 360, 132, '500 13px system-ui', '#9db8c6');
+
+        // Fine divider + music score markers
+        drawNotes(now);
+        ctx.strokeStyle = 'rgba(134,203,212,.24)'; ctx.beginPath(); ctx.moveTo(38, NOTE_TOP_Y); ctx.lineTo(682, NOTE_TOP_Y); ctx.stroke();
+        text('MELODY', 42, NOTE_TOP_Y + 28, '600 12px system-ui', '#8ccbbf', 'left');
+        text(`${BPM} BPM  ·  4/4`, 676, NOTE_TOP_Y + 28, '500 12px system-ui', '#91aebe', 'right');
+
+        // Piano Keyboard at NOTE_Y = 500
+        drawKeyboard(now);
+        ctx.strokeStyle = 'rgba(180,231,229,.13)'; ctx.beginPath(); ctx.moveTo(40, NOTE_Y + 236); ctx.lineTo(680, NOTE_Y + 236); ctx.stroke();
+        text('♫ ', 360, NOTE_Y + 258, '500 13px system-ui', '#a0b5bd');
+
+        // Animated circular tempo & chord visualization below the keyboard
+        const circleY = NOTE_Y + 380;
+        const beat = audio ? (now * BPM / 60) % 1 : (t / 1800) % 1;
+        const scale = 1 + .035 * Math.exp(-beat * 7);
+        ctx.strokeStyle = 'rgba(127,225,217,.19)'; ctx.lineWidth = 1.5;
+        for (let k = 0; k < 3; k++) {
+          ctx.beginPath(); ctx.arc(360, circleY, (58 + k * 20) * scale, 0, Math.PI * 2); ctx.stroke();
+        }
+        ctx.fillStyle = 'rgba(96,222,209,.09)'; ctx.beginPath(); ctx.arc(360, circleY, 62 * scale, 0, 2 * Math.PI); ctx.fill();
+        text('NOW PLAYING', 360, circleY - 12, '600 13px system-ui', '#8babae');
+        text(running ? currentChord : 'READY TO PLAY', 360, circleY + 18, '600 24px system-ui', '#e8fff8');
+        text('Every note made in real time', 360, circleY + 74, '400 15px system-ui', '#a7b9c8');
+
+        // Ambient lower deck card
+        const deckY = circleY + 130;
+        if (deckY + 90 < H) {
+          ctx.save();
+          ctx.fillStyle = 'rgba(14,24,40,.45)';
+          ctx.strokeStyle = 'rgba(134,203,212,.12)';
+          ctx.lineWidth = 1;
+          roundedRect(48, deckY, W - 96, 76, 16);
+          ctx.fill(); ctx.stroke();
+          text('STREAM AUDIO', 360, deckY + 28, '600 12px system-ui', '#799aa7');
+          text(running ? 'PROCEDURAL SYNTHESIS • ACTIVE' : 'INITIALIZING', 360, deckY + 54, '700 15px system-ui', '#8df2e2');
+          ctx.restore();
+        }
+      }
+      requestAnimationFrame(frame);
+
+      // Each note is synthesized mathematically into a short piano-like waveform.
+      // This caches only the pitches actually used, and requires NO audio downloads.
+      function pianoBuffer(midi) {
+        if (activeBuffers.has(midi)) return activeBuffers.get(midi);
+        const sr = audio.sampleRate, seconds = 2.45, len = Math.ceil(seconds * sr);
+        const buf = audio.createBuffer(1, len, sr), data = buf.getChannelData(0);
+        const f = 440 * Math.pow(2, (midi - 69) / 12), tau = 2 * Math.PI * f;
+        let seed = (midi * 99173 + 11) >>> 0;
+        for (let i = 0; i < len; i++) {
+          const t = i / sr;
+          const a = Math.min(1, t / .004);
+          const fundamental = .68 * Math.exp(-1.48 * t) * Math.sin(tau * t);
+          const partial2 = .19 * Math.exp(-3.0 * t) * Math.sin(tau * 2.004 * t + .15);
+          const partial3 = .11 * Math.exp(-4.5 * t) * Math.sin(tau * 3.013 * t + .4);
+          const partial4 = .055 * Math.exp(-6.8 * t) * Math.sin(tau * 4.04 * t);
+          const partial5 = .025 * Math.exp(-8.5 * t) * Math.sin(tau * 5.08 * t);
+          seed = (1664525 * seed + 1013904223) >>> 0;
+          const hammer = ((seed / 4294967296) - .5) * .065 * Math.exp(-45 * t);
+          data[i] = a * (fundamental + partial2 + partial3 + partial4 + partial5 + hammer) * .90;
+        }
+        activeBuffers.set(midi, buf);
+        return buf;
+      }
+      function sound(n) {
+        if (!audio || audio.state !== 'running') return;
+        const when = Math.max(n.when, audio.currentTime + .005);
+        const src = audio.createBufferSource(); src.buffer = pianoBuffer(n.midi);
+        const vol = { melody: .30, chord: .12, bass: .19 }[n.voice] * n.strength;
+        const g = audio.createGain();
+        g.gain.setValueAtTime(.0001, when);
+        g.gain.exponentialRampToValueAtTime(Math.max(.0002, vol), when + .008);
+        g.gain.exponentialRampToValueAtTime(Math.max(.00015, vol * .40), when + .17);
+        const release = Math.min(2.42, Math.max(.7, n.dur + 1.0));
+        g.gain.exponentialRampToValueAtTime(.0001, when + release);
+        src.connect(g); g.connect(master); g.connect(echoSend);
+        src.start(when); src.stop(when + Math.min(2.44, release + .02));
+        src.onended = () => { try { src.disconnect(); g.disconnect(); } catch (_) { } };
+      }
+      function addNote(midi, when, dur, voice, strength = 1) {
+        if (!KEY_POS.has(midi)) return;
+        notes.push({ midi, when, dur, voice, strength, scheduled: false });
+      }
+      function melodyPitch(chord) {
+        const chordTones = chord.tones.flatMap(v => [v, v + 12]).filter(v => v >= 64 && v <= 81);
+        const options = (Math.random() < .76 ? chordTones : SCALE.filter(v => v >= 64 && v <= 81));
+        const nearby = options.filter(v => Math.abs(v - previousMelody) <= 5);
+        let result = choose(nearby.length ? nearby : options);
+        if (Math.random() < .12) result = previousMelody;
+        previousMelody = result;
+        return result;
+      }
+      function planStep() {
+        const sub = stepIndex % 8;
+        if (sub === 0) {
+          if (barIndex % 4 === 0) {
+            // A different chord sequence every four bars; never a prerecorded track.
+            let next = Math.floor(Math.random() * PROGRESSIONS.length);
+            if (next === progression) next = (next + 1) % PROGRESSIONS.length;
+            progression = next;
+          }
+          const chord = CHORDS[PROGRESSIONS[progression][barIndex % 4]];
+          chordChanges.push({ when: planningAt, name: chord.name });
+          addNote(chord.root, planningAt, 1.12, 'bass', .95);
+          // Airy chord spread, quieter than the melody.
+          for (let i = 0; i < 3; i++) addNote(chord.tones[i], planningAt + i * .045, 1.45, 'chord', rand(.76, .94));
+        }
+        const chord = CHORDS[PROGRESSIONS[progression][barIndex % 4]];
+        if (sub === 4) addNote(chord.root + 7 <= 83 ? chord.root + 7 : chord.root, planningAt, .74, 'bass', .62);
+        if (sub === 2 || sub === 6) addNote(choose(chord.tones), planningAt, .55, 'chord', .64);
+        if (sub === 0 || Math.random() < .78) {
+          const midi = melodyPitch(chord);
+          const dur = choose([STEP * .78, STEP * 1.36, STEP * 1.85]);
+          addNote(midi, planningAt + rand(0, .012), dur, 'melody', rand(.82, 1.08));
+        }
+        planningAt += STEP;
+        stepIndex++;
+        if (stepIndex % 8 === 0) barIndex++;
+      }
+      function scheduler() {
+        if (!running || !audio) return;
+        const now = audio.currentTime;
+        while (planningAt < now + NOTE_TRAVEL + .2) planStep();
+        for (const n of notes) {
+          if (!n.scheduled && n.when < now + .19) { sound(n); n.scheduled = true; }
+        }
+        while (chordChanges.length && chordChanges[0].when <= now) {
+          currentChord = chordChanges.shift().name;
+        }
+        // Bounded arrays: essential for hour-long streaming without memory growth.
+        notes = notes.filter(n => n.when + n.dur > now - .45);
+      }
+      async function startMusic() {
+        if (running && audio && audio.state === 'running') return;
+        try {
+          if (!audio) {
+            const AudioCtor = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtor) throw new Error('Web Audio not supported');
+            audio = new AudioCtor({ latencyHint: 'playback' });
+            master = audio.createGain(); master.gain.value = .86;
+            const limiter = audio.createDynamicsCompressor();
+            limiter.threshold.value = -9; limiter.knee.value = 12; limiter.ratio.value = 3;
+            limiter.attack.value = .008; limiter.release.value = .2;
+            master.connect(limiter); limiter.connect(audio.destination);
+            echoSend = audio.createGain(); echoSend.gain.value = .11;
+            echo = audio.createDelay(.8); echo.delayTime.value = .29;
+            const feedback = audio.createGain(); feedback.gain.value = .18;
+            const echoFilter = audio.createBiquadFilter(); echoFilter.type = 'lowpass'; echoFilter.frequency.value = 2600;
+            echoSend.connect(echo); echo.connect(echoFilter); echoFilter.connect(feedback);
+            feedback.connect(echo); echoFilter.connect(limiter);
+          }
+          if (audio.state === 'suspended') {
+            await audio.resume().catch(() => { });
+          }
+          if (!running) {
+            running = true;
+            planningAt = audio.currentTime + .38;
+            nextStep = planningAt;
+            scheduler();
+            if (!timer) timer = setInterval(scheduler, 40);
+            window.addEventListener('pagehide', () => { clearInterval(timer); audio?.close(); }, { once: true });
+          }
+        } catch (err) {
+          console.warn('Audio auto-resume waiting for user interaction:', err);
+        }
+      }
+
+      // Automatic playback on page load
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', startMusic);
+      } else {
+        startMusic();
+      }
+      window.addEventListener('load', startMusic);
+      setTimeout(startMusic, 200);
+
+      // Seamless fallback: resume audio immediately on any user gesture if browser blocked unprompted autoplay
+      const unlockEvents = ['pointerdown', 'touchstart', 'click', 'keydown'];
+      const unlockAudio = () => {
+        if (!running || (audio && audio.state !== 'running')) {
+          startMusic();
+        }
+      };
+      unlockEvents.forEach(evt => window.addEventListener(evt, unlockAudio, { passive: true }));
+      window.PIANO_STATUS = () => ({ running, audioState: audio?.state || 'not-started', notesPending: notes.length, currentChord });
+    })();
+  </script>
 </body>
+
 </html>
